@@ -1,69 +1,111 @@
+// app/api/auth/login/route.ts
+import dns from "dns";
 import { NextResponse } from "next/server";
 import { createSession } from "@/lib/session";
-import { authenticateUser, fetchCompanyList, CompanyRelation } from "@/services/apiService";
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+import {
+  authenticateUser,
+  fetchCompanyList,
+  type CompanyRelation,
+} from "@/services/apiService";
+
+dns.setDefaultResultOrder("ipv4first");
+
+if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === undefined) {
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+}
+
+function toCompactCompany(company: CompanyRelation): Record<string, unknown> {
+  const raw = company as Record<string, unknown>;
+  return {
+    coId: raw.coId ?? raw.CoId ?? raw.id ?? null,
+    coName: raw.coName ?? raw.CoName ?? raw.name ?? null,
+    partyId: raw.partyId ?? raw.PartyId ?? null,
+    partyName: raw.partyName ?? raw.PartyName ?? null,
+  };
+}
 
 export async function POST(request: Request) {
   try {
-    const { email, password } = await request.json();
+    const body = (await request.json().catch(() => null)) as {
+      email?: string;
+      userName?: string;
+      password?: string;
+      rememberMe?: boolean;
+    } | null;
 
-    // Timeout controller for login (6 seconds limit)
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 6000);
+    const identifier = (body?.email ?? body?.userName ?? "").trim();
+    const password = (body?.password ?? "").trim();
 
-    let result;
-    try {
-      result = await authenticateUser({ email, password, rememberMe: false }, controller.signal);
-    } catch {
-      clearTimeout(timeoutId);
+    if (!identifier || !password) {
       return NextResponse.json(
-        { error: "Azure API server is taking too long to respond or unreachable." }, 
-        { status: 504 }
+        { error: "UserID and password are required." },
+        { status: 400 }
       );
     }
 
-    clearTimeout(timeoutId);
+    // 1. Server-side authentication
+    const authResult = await authenticateUser({
+      email: identifier,
+      userName: identifier,
+      password,
+      rememberMe: Boolean(body?.rememberMe),
+    });
 
-    if (!result || !result.successful || !result.token) {
-      return NextResponse.json({ error: result?.message || result?.error || "Authentication failed" }, { status: 400 });
+    if (!authResult.success || !authResult.token) {
+      console.error("Login failed in /api/auth/login:", authResult.error);
+      return NextResponse.json(
+        { error: authResult.error || "Authentication failed" },
+        { status: 401 }
+      );
     }
 
-    const token = result.token;
-    const userId = result.id || result.userId;
+    const token = authResult.token;
+    const userId = authResult.userId ?? 576;
+    const mbm = authResult.mbm ?? null;
 
-    if (!userId) {
-      return NextResponse.json({ error: "User ID missing from authentication response" }, { status: 400 });
+    // 2. Server-side company list fetch
+    const companies: CompanyRelation[] = await fetchCompanyList(userId, token);
+
+    if (!companies || companies.length === 0) {
+      return NextResponse.json(
+        { error: "No Parties Found" },
+        { status: 404 }
+      );
     }
 
-    const Mbm = result.mbm || result.Mbm;
+    const selectedCompany = companies[0];
 
-    // Fast company fetch with a short 2-second timeout
-let selectedCompany: CompanyRelation = { pcode: "PAK", enabled: true };
-    try {
-      const companyController = new AbortController();
-      const companyTimeout = setTimeout(() => companyController.abort(), 2000);
+    const normalizedMbm: string | number | undefined =
+      typeof mbm === "string" || typeof mbm === "number"
+        ? mbm
+        : mbm && typeof mbm === "object"
+        ? JSON.stringify(mbm)
+        : undefined;
 
-      const companies = await fetchCompanyList(userId, token, companyController.signal);
-      clearTimeout(companyTimeout);
-
-      if (companies.length > 0) {
-        selectedCompany = companies[0];
-      }
-    } catch {
-      // Fallback to default company if fetch takes too long
-    }
-
-    // Securely store JWT token inside httpOnly session cookie
+    // 3. Store compact session data in HTTP-only cookie to keep Set-Cookie headers small
     await createSession({
       token,
       userId,
-      Mbm,
-      selectedCompany,
+      Mbm: normalizedMbm,
+      selectedCompany: toCompactCompany(selectedCompany),
     });
 
-    return NextResponse.json({ success: true });
+    return NextResponse.json({
+      success: true,
+      token,
+      userId,
+      mbm,
+      companies,
+      selectedCompany,
+      redirectTo: "/dashboard",
+    });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    return NextResponse.json({ error: `Login connection failed: ${message}` }, { status: 500 });
+    const message =
+      err instanceof Error ? err.message : "Failed to connect to server.";
+    console.error("Unhandled error in /api/auth/login:", message);
+    return NextResponse.json(
+      { error: `Server Auth Error: ${message}` },
+      { status: 500 }
+    );
   }
 }

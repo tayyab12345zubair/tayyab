@@ -3,7 +3,8 @@ import { cookies } from "next/headers";
 import { SignJWT, jwtVerify } from "jose";
 
 const SECRET_KEY = new TextEncoder().encode(
-  process.env.SESSION_SECRET || "default_super_secret_key_change_in_production_32bytes"
+  process.env.SESSION_SECRET ||
+    "default_super_secret_key_change_in_production_32bytes"
 );
 
 export interface SessionData {
@@ -11,15 +12,22 @@ export interface SessionData {
   userId: number | string;
   Mbm?: string | number;
   tokenExpiry?: string;
-  selectedCompany: Record<string, unknown>; // 'any' ki jagah yeh use karein
+  selectedCompany: Record<string, unknown>;
 }
 
-// Session ko encrypt karke opaque JWT cookie mein store karna
 export async function createSession(data: SessionData) {
-  const encryptedSession = await new SignJWT({ ...data })
+  const safeCompany =
+    data.selectedCompany && typeof data.selectedCompany === "object"
+      ? { ...data.selectedCompany }
+      : {};
+
+  const encryptedSession = await new SignJWT({
+    ...data,
+    selectedCompany: safeCompany,
+  })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt()
-    .setExpirationTime("7d") // Session lifespan
+    .setExpirationTime("7d")
     .sign(SECRET_KEY);
 
   const cookieStore = await cookies();
@@ -30,11 +38,10 @@ export async function createSession(data: SessionData) {
     secure: process.env.NODE_ENV === "production",
     path: "/",
     sameSite: "lax",
-    maxAge: 60 * 60 * 24 * 7, // 7 days
+    maxAge: 60 * 60 * 24 * 7,
   });
 }
 
-// Server-side session ko retrieve aur decrypt karna
 export async function getSession(): Promise<SessionData | null> {
   const cookieStore = await cookies();
   const sessionCookie = cookieStore.get("app_session")?.value;
@@ -49,7 +56,6 @@ export async function getSession(): Promise<SessionData | null> {
   }
 }
 
-// Session destroy karna (Logout)
 export async function destroySession() {
   const cookieStore = await cookies();
   cookieStore.delete("app_session");
